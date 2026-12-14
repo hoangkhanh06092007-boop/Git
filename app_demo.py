@@ -7,6 +7,8 @@ import base64
 import random
 import hashlib
 import tempfile
+import threading
+from collections import OrderedDict
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
@@ -57,10 +59,39 @@ default_states = {
     "lib_page_quiz": None,
     "lib_page_sgk": "",
     "lib_page_quiz_num": None,
+    # AI Tutor / Chatbot states
+    "chat_messages": [],
+    "chat_tutor_mode": "🎓 Gia sư giảng bài chi tiết",
+    "chat_book_filter": "Tất cả SGK PDF (data/SGK_PDF)",
+    "chat_pending_prompt": None,
+    "chat_custom_api_key": "",
 }
+def _normalize_zoom_pct(val) -> int:
+    """Chuẩn hóa giá trị mức thu phóng về số nguyên hợp lệ (tránh lỗi kiểu str từ phiên cũ)."""
+    valid_zooms = (80, 100, 125, 150)
+    if isinstance(val, (int, float)) and int(val) in valid_zooms:
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip().replace("%", "").strip()
+        if s.isdigit() and int(s) in valid_zooms:
+            return int(s)
+    return 100
+
+
 for k, v in default_states.items():
     if k not in st.session_state:
         st.session_state[k] = v
+
+# Đảm bảo tương thích ngược nếu trình duyệt còn lưu session_state từ phiên bản cũ
+st.session_state["lib_zoom_pct"] = _normalize_zoom_pct(st.session_state.get("lib_zoom_pct", 100))
+if "reader_zoom_select" in st.session_state:
+    st.session_state["reader_zoom_select"] = _normalize_zoom_pct(st.session_state["reader_zoom_select"])
+if st.session_state.get("lib_spread_mode") not in ("2 trang (Mở đôi)", "1 trang"):
+    st.session_state["lib_spread_mode"] = "2 trang (Mở đôi)"
+try:
+    st.session_state["lib_current_page"] = max(1, int(st.session_state.get("lib_current_page", 1)))
+except (TypeError, ValueError):
+    st.session_state["lib_current_page"] = 1
 
 @st.cache_data
 def load_test_data():
@@ -1206,6 +1237,52 @@ def scan_library_pdfs() -> list:
     return books
 
 
+_st_fragment = getattr(st, "fragment", lambda f: f)
+
+_PDF_CACHE_LOCK = threading.Lock()
+_PDF_PAGE_CACHE: OrderedDict = OrderedDict()
+_PREFETCH_IN_FLIGHT: set = set()
+_MAX_PDF_CACHE_ITEMS = 180
+
+
+def _cache_get_page(key: tuple) -> bytes | None:
+    with _PDF_CACHE_LOCK:
+        val = _PDF_PAGE_CACHE.get(key)
+        if val is not None:
+            _PDF_PAGE_CACHE.move_to_end(key)
+        return val
+
+
+def _cache_put_page(key: tuple, data: bytes) -> None:
+    with _PDF_CACHE_LOCK:
+        _PDF_PAGE_CACHE[key] = data
+        _PDF_PAGE_CACHE.move_to_end(key)
+        while len(_PDF_PAGE_CACHE) > _MAX_PDF_CACHE_ITEMS:
+            _PDF_PAGE_CACHE.popitem(last=False)
+
+
+def _encode_fitz_page(page, zoom_scale: float, img_format: str = "JPEG", jpeg_quality: int = 88) -> bytes:
+    import fitz
+    mat = fitz.Matrix(zoom_scale, zoom_scale)
+    pix = page.get_pixmap(matrix=mat, alpha=False)
+    if img_format.upper() == "JPEG":
+        return pix.tobytes("jpg", jpg_quality=jpeg_quality)
+    return pix.tobytes("png")
+
+
+def _encode_pdfium_page(page, zoom_scale: float, img_format: str = "JPEG", jpeg_quality: int = 88) -> bytes:
+    bitmap = page.render(scale=zoom_scale * 1.4)
+    pil_img = bitmap.to_pil()
+    buf = io.BytesIO()
+    if img_format.upper() == "JPEG":
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
+        pil_img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+    else:
+        pil_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 @st.cache_data(show_spinner=False)
 def get_pdf_page_count(pdf_path: str, file_mtime: float) -> int:
     """Lấy tổng số trang của tệp PDF."""
@@ -1231,9 +1308,23 @@ def get_pdf_page_count(pdf_path: str, file_mtime: float) -> int:
             return 0
 
 
-@st.cache_data(show_spinner=False)
-def render_pdf_page_png(pdf_path: str, page_num_1idx: int, zoom_scale: float, file_mtime: float) -> bytes | None:
-    """Render 1 trang PDF (1-indexed) sang ảnh PNG sắc nét với bộ nhớ đệm."""
+def render_pdf_page_image(
+    pdf_path: str,
+    page_num_1idx: int,
+    zoom_scale: float,
+    file_mtime: float,
+    img_format: str = "JPEG",
+    jpeg_quality: int = 88,
+) -> bytes | None:
+    """Render 1 trang PDF (1-indexed) sang ảnh JPEG/PNG với bộ nhớ đệm RAM siêu tốc."""
+    fmt = img_format.upper()
+    z_key = round(float(zoom_scale), 3)
+    cache_key = (pdf_path, int(page_num_1idx), z_key, float(file_mtime), fmt, int(jpeg_quality))
+
+    cached = _cache_get_page(cache_key)
+    if cached is not None:
+        return cached
+
     backend = _check_pdf_renderer()
     if backend == "fitz":
         import fitz
@@ -1241,11 +1332,9 @@ def render_pdf_page_png(pdf_path: str, page_num_1idx: int, zoom_scale: float, fi
         if page_num_1idx < 1 or page_num_1idx > len(doc):
             doc.close()
             return None
-        page = doc[page_num_1idx - 1]
-        mat = fitz.Matrix(zoom_scale, zoom_scale)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        img_bytes = pix.tobytes("png")
+        img_bytes = _encode_fitz_page(doc[page_num_1idx - 1], z_key, fmt, jpeg_quality)
         doc.close()
+        _cache_put_page(cache_key, img_bytes)
         return img_bytes
     elif backend == "pypdfium2":
         import pypdfium2 as pdfium
@@ -1253,14 +1342,88 @@ def render_pdf_page_png(pdf_path: str, page_num_1idx: int, zoom_scale: float, fi
         if page_num_1idx < 1 or page_num_1idx > len(doc):
             doc.close()
             return None
-        page = doc[page_num_1idx - 1]
-        bitmap = page.render(scale=zoom_scale * 1.4)
-        pil_img = bitmap.to_pil()
-        buf = io.BytesIO()
-        pil_img.save(buf, format="PNG")
+        img_bytes = _encode_pdfium_page(doc[page_num_1idx - 1], z_key, fmt, jpeg_quality)
         doc.close()
-        return buf.getvalue()
+        _cache_put_page(cache_key, img_bytes)
+        return img_bytes
     return None
+
+
+def render_pdf_page_png(pdf_path: str, page_num_1idx: int, zoom_scale: float, file_mtime: float) -> bytes | None:
+    """Render 1 trang PDF sang PNG (tương thích ngược cho ảnh bìa & sinh câu hỏi)."""
+    return render_pdf_page_image(pdf_path, page_num_1idx, zoom_scale, file_mtime, img_format="PNG")
+
+
+def _prefetch_pdf_pages_async(
+    pdf_path: str,
+    page_nums: list[int],
+    total_pages: int,
+    zoom_scale: float,
+    file_mtime: float,
+    img_format: str = "JPEG",
+    jpeg_quality: int = 88,
+) -> None:
+    """Tải trước ngầm các trang liền kề vào RAM để lật trang tức thì (0ms chờ)."""
+    backend = _check_pdf_renderer()
+    if backend not in ("fitz", "pypdfium2"):
+        return
+
+    fmt = img_format.upper()
+    z_key = round(float(zoom_scale), 3)
+    valid_pages = []
+    seen = set()
+    for p in page_nums:
+        if 1 <= p <= total_pages and p not in seen:
+            seen.add(p)
+            ck = (pdf_path, int(p), z_key, float(file_mtime), fmt, int(jpeg_quality))
+            if _cache_get_page(ck) is None:
+                valid_pages.append(p)
+
+    if not valid_pages:
+        return
+
+    job_sig = (pdf_path, tuple(valid_pages), z_key, float(file_mtime), fmt)
+    with _PDF_CACHE_LOCK:
+        if job_sig in _PREFETCH_IN_FLIGHT:
+            return
+        _PREFETCH_IN_FLIGHT.add(job_sig)
+
+    def _worker():
+        try:
+            if backend == "fitz":
+                import fitz
+                doc = fitz.open(pdf_path)
+                try:
+                    n_doc = len(doc)
+                    for p in valid_pages:
+                        if 1 <= p <= n_doc:
+                            ck = (pdf_path, int(p), z_key, float(file_mtime), fmt, int(jpeg_quality))
+                            if _cache_get_page(ck) is None:
+                                data = _encode_fitz_page(doc[p - 1], z_key, fmt, jpeg_quality)
+                                _cache_put_page(ck, data)
+                finally:
+                    doc.close()
+            elif backend == "pypdfium2":
+                import pypdfium2 as pdfium
+                doc = pdfium.PdfDocument(pdf_path)
+                try:
+                    n_doc = len(doc)
+                    for p in valid_pages:
+                        if 1 <= p <= n_doc:
+                            ck = (pdf_path, int(p), z_key, float(file_mtime), fmt, int(jpeg_quality))
+                            if _cache_get_page(ck) is None:
+                                data = _encode_pdfium_page(doc[p - 1], z_key, fmt, jpeg_quality)
+                                _cache_put_page(ck, data)
+                finally:
+                    doc.close()
+        except Exception:
+            pass
+        finally:
+            with _PDF_CACHE_LOCK:
+                _PREFETCH_IN_FLIGHT.discard(job_sig)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
 
 
 def generate_fallback_cover_png(book: dict) -> bytes:
@@ -1327,8 +1490,19 @@ def _on_jump_input_change(total_pages: int, is_two_page: bool, jump_key: str):
     _set_reader_page(raw_val, total_pages, is_two_page, jump_key)
 
 
+def _on_zoom_select_change():
+    """Callback cập nhật mức thu phóng mượt mà trong fragment."""
+    st.session_state["lib_zoom_pct"] = _normalize_zoom_pct(st.session_state.get("reader_zoom_select", 100))
+
+
+def _on_spread_select_change():
+    """Callback cập nhật chế độ 1 trang / 2 trang mượt mà trong fragment."""
+    st.session_state["lib_spread_mode"] = st.session_state["reader_spread_select"]
+
+
+@_st_fragment
 def render_ebook_reader_view(book: dict):
-    """Giao diện đọc sách điện tử mở đôi 2 trang giống sách thật, hỗ trợ Toàn màn hình hiển thị PDF."""
+    """Giao diện đọc sách điện tử siêu mượt: tải trước trang ngầm, chống mờ/xuyên thấu khi lật trang."""
     pdf_path = book["path"]
     if not os.path.isfile(pdf_path):
         st.error(f"Không tìm thấy tệp sách: `{pdf_path}`")
@@ -1371,7 +1545,8 @@ def render_ebook_reader_view(book: dict):
     jump_key = f"pg_jump_input_{hashlib.md5(pdf_path.encode('utf-8')).hexdigest()[:10]}"
     st.session_state[jump_key] = cur_p
 
-    zoom_pct = st.session_state["lib_zoom_pct"]
+    zoom_pct = _normalize_zoom_pct(st.session_state.get("lib_zoom_pct", 100))
+    st.session_state["lib_zoom_pct"] = zoom_pct
     fs_img_h = f"calc((100vh - 96px) * {zoom_pct / 100.0:.2f})"
     fs_img_max_w = "45vw" if zoom_pct == 100 else "none"
     fs_single_max_w = "90vw" if zoom_pct == 100 else "none"
@@ -1379,14 +1554,23 @@ def render_ebook_reader_view(book: dict):
     fullscreen_extra_css = ""
     if is_fs:
         fullscreen_extra_css = f"""
-        html, body, [data-testid="stAppViewContainer"] {{
+        html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
             overflow: hidden !important;
             background: #090D16 !important;
+        }}
+        body::before {{
+            content: "" !important;
+            position: fixed !important;
+            inset: 0 !important;
+            background: #090D16 !important;
+            z-index: 999990 !important;
+            pointer-events: none !important;
         }}
         [data-testid="stSidebar"],
         [data-testid="stSidebarCollapsedControl"],
         [data-testid="stHeader"],
         [data-testid="stToolbar"],
+        [data-testid="stStatusWidget"],
         [data-baseweb="tab-list"] {{
             display: none !important;
         }}
@@ -1397,13 +1581,13 @@ def render_ebook_reader_view(book: dict):
             right: 0 !important;
             height: 52px !important;
             z-index: 1000002 !important;
-            background: rgba(15, 23, 42, 0.96) !important;
-            backdrop-filter: blur(10px) !important;
+            background: #0F172A !important;
             border-bottom: 1px solid #334155 !important;
             padding: 6px 18px !important;
             margin: 0 !important;
             align-items: center !important;
-            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45) !important;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55) !important;
+            opacity: 1 !important;
         }}
         div[data-testid="stHorizontalBlock"]:has(#fs-top-bar-anchor) button {{
             background-color: #1E293B !important;
@@ -1439,6 +1623,7 @@ def render_ebook_reader_view(book: dict):
             width: 44px !important;
             min-width: 44px !important;
             z-index: 1000003 !important;
+            opacity: 1 !important;
         }}
         div[data-testid="stColumn"]:has(#fs-next-anchor) {{
             position: fixed !important;
@@ -1448,20 +1633,20 @@ def render_ebook_reader_view(book: dict):
             width: 44px !important;
             min-width: 44px !important;
             z-index: 1000003 !important;
+            opacity: 1 !important;
         }}
         div[data-testid="stColumn"]:has(#fs-prev-anchor) button,
         div[data-testid="stColumn"]:has(#fs-next-anchor) button {{
             height: 76px !important;
             border-radius: 12px !important;
-            background: rgba(15, 23, 42, 0.72) !important;
+            background: rgba(15, 23, 42, 0.88) !important;
             color: #F8FAFC !important;
-            border: 1px solid rgba(148, 163, 184, 0.35) !important;
+            border: 1px solid rgba(148, 163, 184, 0.45) !important;
             font-size: 24px !important;
-            backdrop-filter: blur(6px) !important;
         }}
         div[data-testid="stColumn"]:has(#fs-prev-anchor) button:hover:not(:disabled),
         div[data-testid="stColumn"]:has(#fs-next-anchor) button:hover:not(:disabled) {{
-            background: rgba(37, 99, 235, 0.85) !important;
+            background: rgba(37, 99, 235, 0.92) !important;
             border-color: #60A5FA !important;
         }}
         .fs-pdf-stage {{
@@ -1480,6 +1665,7 @@ def render_ebook_reader_view(book: dict):
             overflow: auto !important;
             padding: 10px 60px !important;
             box-sizing: border-box !important;
+            opacity: 1 !important;
         }}
         .fs-pdf-stage .book-spread-wrap {{
             width: auto !important;
@@ -1514,6 +1700,12 @@ def render_ebook_reader_view(book: dict):
 
     reader_css = _strip_html_indent(f"""
     <style>
+    /* Vô hiệu hóa hiệu ứng làm mờ stale element của Streamlit để không bao giờ lộ nền phía sau */
+    [data-stale="true"],
+    [data-stale="true"] * {{
+        opacity: 1 !important;
+        transition: none !important;
+    }}
     {fullscreen_extra_css}
     .reader-desk {{
         background: linear-gradient(180deg, #EDF0F5 0%, #E3E7EE 100%);
@@ -1521,6 +1713,7 @@ def render_ebook_reader_view(book: dict):
         border-radius: 14px;
         padding: 20px 14px 16px 14px;
         box-shadow: inset 0 2px 8px rgba(15, 23, 42, 0.06);
+        opacity: 1 !important;
     }}
     .book-spread-wrap {{
         display: flex;
@@ -1685,29 +1878,25 @@ def render_ebook_reader_view(book: dict):
         )
 
     with tb8:
-        zoom_choice = st.selectbox(
+        st.selectbox(
             "Thu phóng",
             options=[80, 100, 125, 150],
-            index=[80, 100, 125, 150].index(st.session_state["lib_zoom_pct"]),
+            index=[80, 100, 125, 150].index(_normalize_zoom_pct(st.session_state.get("lib_zoom_pct", 100))),
             format_func=lambda z: ("Vừa màn hình" if (is_fs and z == 100) else f"{z}%"),
             label_visibility="collapsed",
             key="reader_zoom_select",
+            on_change=_on_zoom_select_change,
         )
-        if zoom_choice != st.session_state["lib_zoom_pct"]:
-            st.session_state["lib_zoom_pct"] = zoom_choice
-            st.rerun()
 
     with tb9:
-        mode_choice = st.selectbox(
+        st.selectbox(
             "Chế độ trang",
             options=["2 trang (Mở đôi)", "1 trang"],
             index=0 if is_two_page else 1,
             label_visibility="collapsed",
             key="reader_spread_select",
+            on_change=_on_spread_select_change,
         )
-        if mode_choice != st.session_state["lib_spread_mode"]:
-            st.session_state["lib_spread_mode"] = mode_choice
-            st.rerun()
 
     with tb10:
         fs_label = "✕ Thoát toàn màn hình" if is_fs else "⛶ Toàn màn hình"
@@ -1732,8 +1921,8 @@ def render_ebook_reader_view(book: dict):
                 key="gen_mcq_from_reader_page",
             )
 
-    # ---- KHUNG HIỂN THỊ TRANG SÁCH PDF ----
-    base_factor = 2.05 if is_fs else 1.45
+    # ---- KHUNG HIỂN THỊ TRANG SÁCH PDF (JPEG NÉN TỐI ƯU + PREFETCH NGẦM) ----
+    base_factor = 1.95 if is_fs else 1.40
     zoom_scale = (st.session_state["lib_zoom_pct"] / 100.0) * base_factor
     stage_cls = "fs-pdf-stage" if is_fs else "reader-desk"
 
@@ -1753,20 +1942,32 @@ def render_ebook_reader_view(book: dict):
 
     with center_book:
         if is_two_page:
-            left_bytes = render_pdf_page_png(pdf_path, cur_p, zoom_scale, mtime)
-            right_bytes = render_pdf_page_png(pdf_path, cur_p + 1, zoom_scale, mtime) if (cur_p + 1 <= total_pages) else None
+            left_bytes = render_pdf_page_image(pdf_path, cur_p, zoom_scale, mtime, img_format="JPEG", jpeg_quality=88)
+            right_bytes = (
+                render_pdf_page_image(pdf_path, cur_p + 1, zoom_scale, mtime, img_format="JPEG", jpeg_quality=88)
+                if (cur_p + 1 <= total_pages)
+                else None
+            )
+
+            # Tải trước ngầm 2 cặp trang kế tiếp và 1 cặp trang trước đó vào RAM
+            prefetch_targets = [
+                cur_p + 2, cur_p + 3,
+                cur_p + 4, cur_p + 5,
+                cur_p - 2, cur_p - 1,
+            ]
+            _prefetch_pdf_pages_async(pdf_path, prefetch_targets, total_pages, zoom_scale, mtime, img_format="JPEG", jpeg_quality=88)
 
             if left_bytes:
-                left_b64 = base64.b64encode(left_bytes).decode("utf-8")
-                left_inner = f'<img class="book-page-img" src="data:image/png;base64,{left_b64}" alt="Trang {cur_p}" />'
+                left_b64 = base64.b64encode(left_bytes).decode("ascii")
+                left_inner = f'<img class="book-page-img" src="data:image/jpeg;base64,{left_b64}" alt="Trang {cur_p}" />'
             else:
                 left_inner = '<div style="padding:60px; color:#94A3B8;">Không thể hiển thị trang này</div>'
 
             if right_bytes:
-                right_b64 = base64.b64encode(right_bytes).decode("utf-8")
+                right_b64 = base64.b64encode(right_bytes).decode("ascii")
                 right_html = (
                     f'<div class="book-page-right">'
-                    f'<img class="book-page-img" src="data:image/png;base64,{right_b64}" alt="Trang {cur_p + 1}" />'
+                    f'<img class="book-page-img" src="data:image/jpeg;base64,{right_b64}" alt="Trang {cur_p + 1}" />'
                     f'<div class="book-page-footer">{cur_p + 1}</div>'
                     f'</div>'
                 )
@@ -1792,10 +1993,16 @@ def render_ebook_reader_view(book: dict):
             """)
             st.markdown(spread_html, unsafe_allow_html=True)
         else:
-            single_bytes = render_pdf_page_png(pdf_path, cur_p, zoom_scale * 1.15, mtime)
+            single_zoom = zoom_scale * 1.12
+            single_bytes = render_pdf_page_image(pdf_path, cur_p, single_zoom, mtime, img_format="JPEG", jpeg_quality=88)
+
+            # Tải trước ngầm 3 trang kế tiếp và 1 trang trước đó vào RAM
+            prefetch_targets = [cur_p + 1, cur_p + 2, cur_p + 3, cur_p - 1]
+            _prefetch_pdf_pages_async(pdf_path, prefetch_targets, total_pages, single_zoom, mtime, img_format="JPEG", jpeg_quality=88)
+
             if single_bytes:
-                single_b64 = base64.b64encode(single_bytes).decode("utf-8")
-                single_inner = f'<img class="book-page-img" src="data:image/png;base64,{single_b64}" alt="Trang {cur_p}" />'
+                single_b64 = base64.b64encode(single_bytes).decode("ascii")
+                single_inner = f'<img class="book-page-img" src="data:image/jpeg;base64,{single_b64}" alt="Trang {cur_p}" />'
             else:
                 single_inner = '<div style="padding:60px; color:#94A3B8;">Không thể hiển thị trang này</div>'
 
@@ -2107,14 +2314,827 @@ def render_library_catalog_view():
                         st.rerun()
 
 
+
+
 # ==============================================================================
-# 7. GIAO DIỆN 4 CHẾ ĐỘ HOẠT ĐỘNG (TABS)
+# 7. TRỢ LÝ AI & GIA SƯ GIẢNG BÀI TỪ NGUỒN PDF SÁCH GIÁO KHOA (TAB 5)
 # ==============================================================================
-tab1, tab2, tab3, tab4 = st.tabs([
+VI_STOPWORDS = {
+    "là", "của", "và", "các", "những", "trong", "cho", "về", "như", "thế", "nào",
+    "giải", "thích", "giảng", "bài", "mình", "em", "tôi", "bạn", "hãy", "giúp",
+    "với", "được", "không", "có", "gì", "tại", "sao", "vì", "khi", "nào", "để",
+    "một", "hai", "ba", "này", "đó", "kia", "ở", "từ", "đến", "ra", "vào", "lên",
+    "xuống", "theo", "trên", "dưới", "nội", "dung", "vấn", "đề", "chưa", "hiểu",
+    "câu", "hỏi", "đáp", "án", "sgk", "sách", "giáo", "khoa", "sinh", "học", "lớp",
+    "tóm", "tắt", "phân", "biệt", "nêu", "trình", "bày", "cho", "biết", "chi", "tiết",
+}
+
+
+def _load_gemini_api_key() -> str:
+    """Tự động tìm GEMINI_API_KEY / GOOGLE_API_KEY từ session, biến môi trường, tệp .env hoặc step3_rag_generate."""
+    custom_key = str(st.session_state.get("chat_custom_api_key", "")).strip()
+    if custom_key:
+        return custom_key
+
+    for env_name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"]:
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    env_candidates = [
+        os.path.join(base_dir, ".env"),
+        os.path.join(os.getcwd(), ".env"),
+        os.path.join(os.path.dirname(base_dir), ".env"),
+    ]
+    for env_path in env_candidates:
+        if os.path.isfile(env_path):
+            try:
+                with open(env_path, "r", encoding="utf-8") as ef:
+                    for raw_line in ef:
+                        line = raw_line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        if k in ("GEMINI_API_KEY", "GOOGLE_API_KEY") and v:
+                            os.environ[k] = v
+                            return v
+            except Exception:
+                pass
+
+    try:
+        import step3_rag_generate as s3
+        for attr in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "API_KEY", "api_key"]:
+            val = getattr(s3, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        pass
+
+    return ""
+
+
+SGK_OCR_PDF_DIR = os.path.join("data", "SGK_PDF")
+os.makedirs(SGK_OCR_PDF_DIR, exist_ok=True)
+
+
+def _discover_all_sgk_pdfs() -> list:
+    """Chỉ quét các tệp PDF sách giáo khoa đã OCR bên trong thư mục data/SGK_PDF."""
+    os.makedirs(SGK_OCR_PDF_DIR, exist_ok=True)
+    books = []
+    seen_paths = set()
+
+    for root, _, files in os.walk(SGK_OCR_PDF_DIR):
+        for fn in files:
+            if fn.lower().endswith(".pdf"):
+                full_p = os.path.join(root, fn)
+                rp = os.path.realpath(full_p)
+                if rp not in seen_paths and os.path.isfile(full_p):
+                    seen_paths.add(rp)
+                    books.append(parse_biology_book_metadata(full_p))
+
+    books.sort(key=lambda b: (b["grade_num"], b["category"], b["title"], b["filename"]))
+    return books
+
+
+def _extract_pages_from_pdf(pdf_path: str) -> list:
+    """Trích xuất văn bản từng trang PDF (trả về danh sách tuple (page_num_1idx, text))."""
+    pages_text = []
+    # Ưu tiên PyMuPDF (fitz)
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+        for idx, page in enumerate(doc, start=1):
+            txt = page.get_text("text") or ""
+            txt = re.sub(r"[ \t]+", " ", txt)
+            txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+            if txt:
+                pages_text.append((idx, txt))
+        doc.close()
+        return pages_text
+    except Exception:
+        pass
+
+    # Dự phòng 2: pypdf
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(pdf_path)
+        for idx, page in enumerate(reader.pages, start=1):
+            txt = page.extract_text() or ""
+            txt = re.sub(r"[ \t]+", " ", txt)
+            txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+            if txt:
+                pages_text.append((idx, txt))
+        return pages_text
+    except Exception:
+        pass
+
+    # Dự phòng 3: pypdfium2
+    try:
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(pdf_path)
+        for idx in range(len(doc)):
+            page = doc[idx]
+            textpage = page.get_textpage()
+            txt = textpage.get_text_range() or ""
+            txt = re.sub(r"[ \t]+", " ", txt)
+            txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+            if txt:
+                pages_text.append((idx + 1, txt))
+        doc.close()
+    except Exception:
+        pass
+
+    return pages_text
+
+
+@st.cache_data(show_spinner=False)
+def build_sgk_pdf_chunk_index(pdf_signatures: tuple) -> list:
+    """Xây dựng chỉ mục đoạn văn bản (chunks) kèm số trang từ toàn bộ tệp PDF SGK."""
+    chunks = []
+    chunk_size = 850
+    overlap = 160
+
+    for pdf_path, mtime, title, grade_label, category, filename in pdf_signatures:
+        if not os.path.isfile(pdf_path):
+            continue
+        pages = _extract_pages_from_pdf(pdf_path)
+        for page_num, p_text in pages:
+            if len(p_text) <= chunk_size:
+                chunks.append({
+                    "book_title": title,
+                    "grade_label": grade_label,
+                    "category": category,
+                    "filename": filename,
+                    "page": page_num,
+                    "text": p_text,
+                    "text_low": p_text.lower(),
+                })
+            else:
+                start = 0
+                step = max(200, chunk_size - overlap)
+                while start < len(p_text):
+                    sub = p_text[start: start + chunk_size].strip()
+                    if len(sub) >= 60:
+                        chunks.append({
+                            "book_title": title,
+                            "grade_label": grade_label,
+                            "category": category,
+                            "filename": filename,
+                            "page": page_num,
+                            "text": sub,
+                            "text_low": sub.lower(),
+                        })
+                    start += step
+    return chunks
+
+
+def _tokenize_vi(text: str) -> list:
+    tokens = re.findall(r"[0-9a-zA-ZÀ-ỹ]+", text.lower())
+    return [t for t in tokens if len(t) >= 2 and t not in VI_STOPWORDS]
+
+
+def _query_chromadb_for_chat(query: str, top_k: int = 4) -> list:
+    """Truy vấn bổ sung từ ChromaDB local (nếu đã lập chỉ mục) và chuẩn hóa kết quả."""
+    results = []
+    chroma_dirs = [
+        "chroma_db",
+        "vectordb",
+        "vector_db",
+        os.path.join("data", "chroma_db"),
+        os.path.join("outputs", "chroma_db"),
+        os.path.join("db", "chroma_db"),
+    ]
+    active_dir = next((d for d in chroma_dirs if os.path.isdir(d)), None)
+    if not active_dir:
+        return results
+
+    try:
+        import step3_rag_generate as s3
+        for fn_name in ["retrieve_sgk_context", "search_sgk", "retrieve_context", "query_vectordb"]:
+            fn = getattr(s3, fn_name, None)
+            if callable(fn):
+                raw_out = fn(query)
+                if isinstance(raw_out, str) and raw_out.strip():
+                    results.append({
+                        "book_title": "ChromaDB Vector Store (SGK)",
+                        "grade_label": "Sinh học",
+                        "page": "VectorDB",
+                        "text": raw_out.strip()[:1600],
+                        "score": 8.5,
+                        "source_type": "ChromaDB",
+                    })
+                    return results
+    except Exception:
+        pass
+
+    try:
+        import chromadb
+        client = chromadb.PersistentClient(path=active_dir)
+        cols = client.list_collections()
+        for col_obj in cols:
+            col_name = col_obj.name if hasattr(col_obj, "name") else str(col_obj)
+            col = client.get_collection(col_name)
+            if col.count() == 0:
+                continue
+            q_res = col.query(query_texts=[query], n_results=min(top_k, col.count()))
+            docs = (q_res.get("documents") or [[]])[0]
+            metas = (q_res.get("metadatas") or [[]])[0]
+            dists = (q_res.get("distances") or [[]])[0]
+            for i, doc_txt in enumerate(docs):
+                if not doc_txt or not str(doc_txt).strip():
+                    continue
+                meta = metas[i] if i < len(metas) and isinstance(metas[i], dict) else {}
+                dist = dists[i] if i < len(dists) else 1.0
+                pg = meta.get("page") or meta.get("trang") or meta.get("page_number") or "N/A"
+                src_name = meta.get("source") or meta.get("book") or col_name
+                sim_score = max(1.0, 10.0 - float(dist) * 4.0)
+                results.append({
+                    "book_title": str(src_name),
+                    "grade_label": str(meta.get("lop", "Sinh học")),
+                    "page": pg,
+                    "text": str(doc_txt).strip(),
+                    "score": round(sim_score, 2),
+                    "source_type": "ChromaDB",
+                })
+    except Exception:
+        pass
+
+    return results
+
+
+def retrieve_sgk_for_chatbot(query: str, book_filter: str = "Tất cả SGK PDF (data/SGK_PDF)", top_k: int = 6) -> list:
+    """Truy xuất lai (Hybrid RAG): Kết hợp tìm kiếm trực tiếp PDF SGK (kèm số trang) + ChromaDB."""
+    all_books = _discover_all_sgk_pdfs()
+    signatures = tuple(
+        (b["path"], os.path.getmtime(b["path"]), b["title"], b["grade_label"], b["category"], b["filename"])
+        for b in all_books
+        if os.path.isfile(b["path"])
+    )
+    chunk_index = build_sgk_pdf_chunk_index(signatures)
+
+    if book_filter != "Tất cả SGK PDF (data/SGK_PDF)":
+        filtered_chunks = [
+            c for c in chunk_index
+            if f"{c['book_title']} ({c['grade_label']}) — {c['filename']}" == book_filter
+            or f"{c['book_title']} ({c['grade_label']})" == book_filter
+            or c["book_title"] == book_filter
+        ]
+        if not filtered_chunks:
+            filtered_chunks = chunk_index
+    else:
+        filtered_chunks = chunk_index
+
+    q_tokens = _tokenize_vi(query)
+    q_bigrams = [f"{q_tokens[i]} {q_tokens[i+1]}" for i in range(len(q_tokens) - 1)]
+    q_trigrams = [f"{q_tokens[i]} {q_tokens[i+1]} {q_tokens[i+2]}" for i in range(len(q_tokens) - 2)]
+
+    n_docs = max(len(filtered_chunks), 1)
+    idf_map = {}
+    for tok in set(q_tokens):
+        df_cnt = sum(1 for c in filtered_chunks if tok in c["text_low"])
+        idf_map[tok] = 1.0 + (2.5 * (1.0 - (df_cnt / n_docs))) if df_cnt > 0 else 0.5
+
+    page_mentions = {int(m) for m in re.findall(r"(?:trang|tr\.?)\s*(\d{1,3})", query.lower())}
+
+    scored_hits = []
+    for chunk in filtered_chunks:
+        t_low = chunk["text_low"]
+        score = 0.0
+
+        if chunk["page"] in page_mentions:
+            score += 14.0
+
+        for tri in q_trigrams:
+            if tri in t_low:
+                score += 6.0
+
+        for bi in q_bigrams:
+            if bi in t_low:
+                score += 3.2
+
+        matched_unique = 0
+        for tok in set(q_tokens):
+            cnt = t_low.count(tok)
+            if cnt > 0:
+                matched_unique += 1
+                score += idf_map.get(tok, 1.0) * min(cnt, 3)
+
+        if q_tokens:
+            coverage = matched_unique / len(set(q_tokens))
+            score += coverage * 4.5
+
+        if score > 1.2:
+            scored_hits.append({
+                "book_title": chunk["book_title"],
+                "grade_label": chunk["grade_label"],
+                "page": chunk["page"],
+                "text": chunk["text"],
+                "score": round(score, 2),
+                "source_type": "PDF SGK",
+            })
+
+    scored_hits.sort(key=lambda x: x["score"], reverse=True)
+    top_pdf_hits = scored_hits[:top_k]
+
+    chroma_hits = _query_chromadb_for_chat(query, top_k=3) if book_filter == "Tất cả SGK PDF (data/SGK_PDF)" else []
+
+    merged = []
+    seen_snippets = set()
+    for item in top_pdf_hits + chroma_hits:
+        sig = item["text"][:120].lower()
+        if sig not in seen_snippets:
+            seen_snippets.add(sig)
+            merged.append(item)
+        if len(merged) >= top_k:
+            break
+
+    return merged
+
+
+def _get_preferred_gemini_models() -> list:
+    """Lấy danh sách model Gemini ưu tiên (tự động đọc từ step3_rag_generate nếu có + các model hoạt động năm 2026)."""
+    candidates = []
+    try:
+        import step3_rag_generate as s3
+        for attr in ["GEMINI_MODEL", "MODEL_NAME", "MODEL", "model_name", "LLM_MODEL", "DEFAULT_MODEL"]:
+            val = getattr(s3, attr, None)
+            if isinstance(val, str) and "gemini" in val.lower():
+                clean_m = val.strip().replace("models/", "")
+                if clean_m and clean_m not in candidates:
+                    candidates.append(clean_m)
+    except Exception:
+        pass
+
+    default_2026_models = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-2.0-flash",
+    ]
+    for m in default_2026_models:
+        if m not in candidates:
+            candidates.append(m)
+    return candidates
+
+
+def _discover_live_gemini_models(client) -> list:
+    """Gọi ListModels để tự động tìm các model hỗ trợ generateContent khả dụng với API key hiện tại."""
+    discovered = []
+    try:
+        for m in client.models.list():
+            m_name = getattr(m, "name", "") or ""
+            clean_name = m_name.replace("models/", "").strip()
+            if not clean_name or "gemini" not in clean_name.lower():
+                continue
+            if any(skip in clean_name.lower() for skip in ["embedding", "imagen", "veo", "aqa", "tts", "audio"]):
+                continue
+            methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if methods and not any("generatecontent" in str(act).lower() for act in methods):
+                continue
+            discovered.append(clean_name)
+    except Exception:
+        pass
+
+    # Ưu tiên các dòng flash mới nhất (2.5 -> 3 -> 2.0 -> các bản gemini khác)
+    def _rank(name: str):
+        nl = name.lower()
+        if "2.5-flash" in nl and "lite" not in nl:
+            return (0, nl)
+        if "2.5-flash-lite" in nl:
+            return (1, nl)
+        if "3" in nl and "flash" in nl:
+            return (2, nl)
+        if "flash" in nl:
+            return (3, nl)
+        if "pro" in nl:
+            return (4, nl)
+        return (5, nl)
+
+    discovered.sort(key=_rank)
+    return discovered
+
+
+def call_gemini_sgk_tutor(
+    user_prompt: str,
+    chat_history: list,
+    retrieved_sources: list,
+    tutor_mode: str,
+    pil_image=None,
+) -> tuple[str, str | None]:
+    """Gọi Gemini API với ngữ cảnh SGK PDF, tự động chọn model khả dụng và xử lý retry thông minh."""
+    api_key = _load_gemini_api_key()
+    if not api_key:
+        return "", (
+            "⚠️ Chưa tìm thấy `GEMINI_API_KEY`! Hãy kiểm tra tệp `.env` trong thư mục dự án "
+            "hoặc nhập tạm khóa API ở mục **⚙️ Trạng thái nguồn SGK PDF (data/SGK_PDF) & API Key** phía trên khung chat."
+        )
+
+    if retrieved_sources:
+        context_blocks = []
+        for idx, src in enumerate(retrieved_sources, start=1):
+            context_blocks.append(
+                f"[Trích đoạn {idx} | Sách: {src['book_title']} ({src['grade_label']}) | Trang: {src['page']}]\n"
+                f"{src['text']}"
+            )
+        sgk_context_str = "\n\n---\n\n".join(context_blocks)
+    else:
+        sgk_context_str = (
+            "(Chưa tìm thấy đoạn văn bản khớp trực tiếp trong các tệp PDF SGK hiện có. "
+            "Hãy vận dụng kiến thức chuẩn chương trình SGK Sinh học phổ thông Việt Nam để giải thích, "
+            "đồng thời lưu ý cho người học biết rằng thư viện PDF hiện chưa có trang sách cụ thể cho mục này.)"
+        )
+
+    if "Gia sư" in tutor_mode:
+        style_instruction = (
+            "CHẾ ĐỘ GIA SƯ GIẢNG BÀI:\n"
+            "- Đóng vai một giáo viên / gia sư Sinh học tận tâm, truyền cảm hứng, giảng bài thật dễ hiểu.\n"
+            "- Chia bài giảng thành các phần mạch lạc: (1) Khái niệm cốt lõi theo SGK, (2) Cơ chế / Diễn biến từng bước dễ hình dung, "
+            "(3) Ví dụ thực tế hoặc hình ảnh liên tưởng giúp nhớ lâu, (4) Tóm tắt 3 ý trọng tâm.\n"
+            "- Nếu học sinh nói chưa hiểu một ý nào đó, hãy đổi cách diễn đạt đơn giản hơn và lấy ví dụ cụ thể."
+        )
+    elif "Luyện tập" in tutor_mode:
+        style_instruction = (
+            "CHẾ ĐỘ LUYỆN TẬP & KIỂM TRA HIỂU BÀI:\n"
+            "- Giải đáp súc tích kiến thức SGK liên quan đến câu hỏi của học sinh.\n"
+            "- Cuối câu trả lời, đặt thêm 1–2 câu hỏi kiểm tra nhanh (trắc nghiệm ngắn hoặc câu hỏi tư duy) "
+            "để học sinh tự trả lời ở lượt tiếp theo và nhận xét nếu học sinh vừa trả lời câu hỏi trước đó."
+        )
+    else:
+        style_instruction = (
+            "CHẾ ĐỘ HỎI ĐÁP & GIẢI BÀI TẬP NHANH:\n"
+            "- Trả lời thẳng vào trọng tâm câu hỏi, chính xác, khoa học, bám sát thuật ngữ Sách giáo khoa Sinh học.\n"
+            "- Nếu là câu hỏi so sánh / phân biệt, hãy trình bày bằng bảng Markdown rõ ràng.\n"
+            "- Nếu là bài tập trắc nghiệm hoặc tự luận (hoặc ảnh bài tập đính kèm), giải thích từng bước và chỉ rõ vì sao chọn đáp án đó."
+        )
+
+    system_instruction = f"""Bạn là **Trợ lý AI & Gia sư Sinh học thông minh** tích hợp trong Hệ thống Multimodal RAG Sinh học.
+
+NGUYÊN TẮC BẮT BUỘC:
+1. **Lấy nguồn chủ yếu từ Sách giáo khoa (SGK) PDF:** Luôn ưu tiên đối chiếu và bám sát các trích đoạn SGK được cung cấp bên dưới. Khi trích dẫn kiến thức từ tài liệu, hãy ghi rõ tên sách và số trang ngay trong câu trả lời, ví dụ: *(SGK Sinh học 11, trang 15)*.
+2. **Trung thực về nguồn trích dẫn:** Tuyệt đối không bịa đặt số trang sách. Nếu câu hỏi mở rộng ngoài các đoạn trích được cung cấp, hãy trả lời chuẩn xác theo chương trình Sinh học phổ thông và ghi chú rõ phần nào là kiến thức mở rộng.
+3. **Trình bày đẹp, trực quan:** Sử dụng Markdown rõ ràng, in đậm thuật ngữ Sinh học quan trọng, dùng ký hiệu hóa học/sinh học chuẩn (ví dụ: $\\text{{CO}}_2$, $\\text{{H}}_2\\text{{O}}$, ATP, NADPH, ADN/DNA, mARN/mRNA).
+
+{style_instruction}
+
+=== NGUỒN TRI THỨC TRÍCH XUẤT TỪ PDF SÁCH GIÁO KHOA ===
+{sgk_context_str}
+=======================================================
+"""
+
+    recent_turns = chat_history[-6:] if chat_history else []
+    history_lines = []
+    for msg in recent_turns:
+        role_lbl = "Học sinh" if msg["role"] == "user" else "Gia sư AI"
+        history_lines.append(f"{role_lbl}: {msg['content']}")
+    history_block = "\n".join(history_lines)
+
+    full_user_message = (
+        f"Lịch sử trò chuyện gần đây:\n{history_block}\n\n"
+        f"Câu hỏi / Yêu cầu hiện tại của người học:\n{user_prompt}"
+        if history_block
+        else user_prompt
+    )
+
+    model_candidates = _get_preferred_gemini_models()
+    model_errors = []
+
+    # Cách 1: SDK mới `google-genai` (với tự động ListModels nếu gặp 404)
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        contents = [full_user_message]
+        if pil_image is not None:
+            contents.append(pil_image)
+
+        tried_models = set()
+        queue = list(model_candidates)
+        did_list_models = False
+
+        while queue:
+            model_name = queue.pop(0)
+            if model_name in tried_models:
+                continue
+            tried_models.add(model_name)
+
+            for attempt in range(2):
+                try:
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            temperature=0.35,
+                        ),
+                    )
+                    if resp and getattr(resp, "text", None):
+                        st.session_state["chat_active_model"] = model_name
+                        return resp.text.strip(), None
+                except Exception as e:
+                    err_s = str(e)
+                    model_errors.append(f"{model_name}: {err_s}")
+                    if ("503" in err_s or "429" in err_s or "UNAVAILABLE" in err_s) and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    if ("404" in err_s or "NOT_FOUND" in err_s) and not did_list_models:
+                        did_list_models = True
+                        live_models = _discover_live_gemini_models(client)
+                        for lm in live_models:
+                            if lm not in tried_models and lm not in queue:
+                                queue.append(lm)
+                    break
+    except ImportError:
+        pass
+    except Exception as e_client:
+        model_errors.append(f"google-genai client: {e_client}")
+
+    # Cách 2: Dự phòng `google-generativeai` (SDK cũ) nếu SDK mới không khả dụng
+    try:
+        import google.generativeai as genai_old
+        genai_old.configure(api_key=api_key)
+
+        old_candidates = list(model_candidates)
+        try:
+            for m in genai_old.list_models():
+                if "generateContent" in getattr(m, "supported_generation_methods", []):
+                    clean_n = m.name.replace("models/", "").strip()
+                    if "gemini" in clean_n.lower() and clean_n not in old_candidates:
+                        old_candidates.append(clean_n)
+        except Exception:
+            pass
+
+        for model_name in old_candidates:
+            try:
+                m = genai_old.GenerativeModel(
+                    model_name=model_name,
+                    system_instruction=system_instruction,
+                )
+                inputs = [full_user_message, pil_image] if pil_image is not None else [full_user_message]
+                resp = m.generate_content(inputs)
+                if resp and getattr(resp, "text", None):
+                    st.session_state["chat_active_model"] = model_name
+                    return resp.text.strip(), None
+            except Exception as e_old:
+                model_errors.append(f"{model_name} (legacy): {e_old}")
+                continue
+    except ImportError:
+        if not model_errors:
+            return "", "❌ Chưa cài thư viện Gemini SDK. Hãy chạy lệnh: `pip install google-genai`"
+
+    summary_err = model_errors[0] if model_errors else "Không nhận được phản hồi từ Gemini API."
+    if len(model_errors) > 1:
+        summary_err += f" | Chi tiết thử model khác: {model_errors[-1]}"
+    return "", f"❌ Lỗi kết nối Gemini API: `{summary_err}`"
+
+
+def export_chat_history_to_docx(messages: list, book_scope: str) -> bytes:
+    """Xuất toàn bộ nội dung bài giảng & hỏi đáp với Trợ lý AI ra file Word (.docx)."""
+    doc = Document()
+    for section in doc.sections:
+        section.left_margin = Cm(2.0)
+        section.right_margin = Cm(2.0)
+        section.top_margin = Cm(1.8)
+        section.bottom_margin = Cm(1.8)
+
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_t = p_title.add_run("GHI CHÉP BÀI GIẢNG & HỎI ĐÁP CÙNG GIA SƯ AI SINH HỌC\n")
+    r_t.font.name = "Times New Roman"
+    r_t.font.size = Pt(14)
+    r_t.font.bold = True
+    r_t.font.color.rgb = RGBColor(23, 54, 93)
+
+    r_sub = p_title.add_run(f"Nguồn tài liệu tham chiếu: {book_scope}")
+    r_sub.font.name = "Times New Roman"
+    r_sub.font.size = Pt(11)
+    r_sub.font.italic = True
+
+    for msg in messages:
+        p_role = doc.add_paragraph()
+        p_role.paragraph_format.space_before = Pt(8)
+        p_role.paragraph_format.space_after = Pt(2)
+        is_user = msg["role"] == "user"
+        r_role = p_role.add_run("👤 Người học: " if is_user else "🤖 Gia sư AI (Nguồn SGK PDF): ")
+        r_role.font.name = "Times New Roman"
+        r_role.font.size = Pt(12)
+        r_role.font.bold = True
+        r_role.font.color.rgb = RGBColor(16, 122, 87) if is_user else RGBColor(23, 54, 93)
+
+        clean_body = re.sub(r"\*\*(.*?)\*\*", r"\1", str(msg.get("content", "")))
+        p_body = doc.add_paragraph()
+        p_body.paragraph_format.left_indent = Cm(0.4)
+        p_body.paragraph_format.line_spacing = 1.2
+        r_b = p_body.add_run(clean_body)
+        r_b.font.name = "Times New Roman"
+        r_b.font.size = Pt(11.5)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def render_sgk_chatbot_tab():
+    """Giao diện Tab 5: Trợ lý AI & Gia sư giảng bài lấy nguồn từ PDF Sách giáo khoa đã OCR (data/SGK_PDF)."""
+    all_sgk_books = _discover_all_sgk_pdfs()
+    book_options = ["Tất cả SGK PDF (data/SGK_PDF)"] + [
+        f"{b['title']} ({b['grade_label']}) — {b['filename']}" for b in all_sgk_books
+    ]
+
+    st.subheader("💬 Trợ lý AI & Gia sư Sinh học (Tra cứu trực tiếp từ PDF SGK đã OCR)")
+    st.caption(
+        f"Đặt bất kỳ câu hỏi nào, nhờ giảng giải bài học chưa hiểu, hoặc tải ảnh sơ đồ lên để AI giải thích "
+        f"dựa trên **{len(all_sgk_books)} quyển PDF SGK đã OCR** trong `{SGK_OCR_PDF_DIR}` & ChromaDB."
+    )
+
+    c_mode, c_book, c_exp, c_clr = st.columns([1.55, 1.65, 1.0, 0.9], vertical_alignment="bottom")
+    with c_mode:
+        tutor_mode = st.selectbox(
+            "Phong cách trả lời của AI:",
+            options=[
+                "🎓 Gia sư giảng bài chi tiết",
+                "🎯 Hỏi đáp & Giải bài tập nhanh",
+                "🧠 Luyện tập & Kiểm tra hiểu bài",
+            ],
+            index=0,
+            key="chat_tutor_mode",
+        )
+    with c_book:
+        selected_book_scope = st.selectbox(
+            "Phạm vi nguồn SGK PDF:",
+            options=book_options,
+            index=0,
+            key="chat_book_filter",
+        )
+    with c_exp:
+        if st.session_state["chat_messages"]:
+            chat_docx = export_chat_history_to_docx(st.session_state["chat_messages"], selected_book_scope)
+            st.download_button(
+                "📥 Lưu bài giảng",
+                data=chat_docx,
+                file_name="Ghi_Chep_Gia_Su_AI_Sinh_Hoc.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                use_container_width=True,
+                key="export_chat_docx_btn",
+            )
+        else:
+            st.button("📥 Lưu bài giảng", disabled=True, use_container_width=True, key="export_chat_disabled")
+    with c_clr:
+        if st.button("🗑️ Xóa chat", use_container_width=True, key="clear_chat_history_btn"):
+            st.session_state["chat_messages"] = []
+            st.rerun()
+
+    opt_c1, opt_c2 = st.columns([1.6, 1.4])
+    with opt_c1:
+        with st.expander("🖼️ Đính kèm hình ảnh sơ đồ / câu hỏi cần giải thích (Tùy chọn)", expanded=False):
+            chat_uploaded_img = st.file_uploader(
+                "Tải ảnh lên để hỏi AI (PNG, JPG):",
+                type=["png", "jpg", "jpeg"],
+                key="chat_vision_uploader",
+            )
+            if chat_uploaded_img is not None:
+                st.image(chat_uploaded_img, caption="Ảnh sẽ được gửi kèm câu hỏi tiếp theo", width=260)
+    with opt_c2:
+        with st.expander("⚙️ Trạng thái nguồn SGK PDF (data/SGK_PDF) & API Key", expanded=False):
+            has_key = bool(_load_gemini_api_key())
+            files_preview = ", ".join(f"`{b['filename']}`" for b in all_sgk_books) if all_sgk_books else "*(Chưa có tệp PDF nào)*"
+            st.markdown(
+                f"- **Thư mục nguồn SGK OCR:** `{os.path.abspath(SGK_OCR_PDF_DIR)}`\n"
+                f"- **Số tệp PDF SGK đã OCR:** `{len(all_sgk_books)} tệp` ({files_preview})\n"
+                f"- **Kết nối Gemini API:** {'✅ Đã sẵn sàng' if has_key else '⚠️ Chưa tìm thấy khóa trong .env'}"
+            )
+            if st.button("🔄 Quét lại thư mục data/SGK_PDF", use_container_width=True, key="refresh_sgk_ocr_btn"):
+                st.cache_data.clear()
+                st.rerun()
+            manual_key = st.text_input(
+                "Nhập tạm GEMINI_API_KEY (nếu chưa cấu hình trong .env):",
+                value=st.session_state.get("chat_custom_api_key", ""),
+                type="password",
+                key="chat_api_key_input",
+            )
+            if manual_key != st.session_state.get("chat_custom_api_key", ""):
+                st.session_state["chat_custom_api_key"] = manual_key
+
+    if not st.session_state["chat_messages"]:
+        st.markdown("##### 💡 Gợi ý bắt đầu nhanh (Nhấn để hỏi ngay):")
+        quick_prompts = [
+            "📖 Giảng giúp mình cơ chế thoát hơi nước ở lá và vai trò của khí khổng theo SGK.",
+            "🧬 Phân biệt chi tiết quá trình nguyên phân và giảm phân sao cho dễ nhớ nhất.",
+            "🌱 Trình bày vai trò của các nguyên tố khoáng thiết yếu đối với thực vật.",
+            "❓ Tóm tắt các ý trọng tâm dễ ra thi trong bài Quang hợp ở thực vật.",
+        ]
+        qp_cols = st.columns(2)
+        for idx, qp_text in enumerate(quick_prompts):
+            with qp_cols[idx % 2]:
+                if st.button(qp_text, use_container_width=True, key=f"quick_prompt_btn_{idx}"):
+                    st.session_state["chat_pending_prompt"] = qp_text
+                    st.rerun()
+
+    st.markdown("---")
+
+    for m_idx, msg in enumerate(st.session_state["chat_messages"]):
+        avatar = "🧑‍🎓" if msg["role"] == "user" else "🧬"
+        with st.chat_message(msg["role"], avatar=avatar):
+            if msg.get("image_bytes"):
+                st.image(msg["image_bytes"], width=300)
+            st.markdown(msg["content"])
+
+            if msg["role"] == "assistant" and msg.get("sources"):
+                with st.expander(
+                    f"📚 Nguồn trích dẫn từ PDF SGK đã tra cứu ({len(msg['sources'])} đoạn liên quan)",
+                    expanded=False,
+                ):
+                    for s_i, src in enumerate(msg["sources"], start=1):
+                        st.markdown(
+                            f"**{s_i}. {src['book_title']}** ({src['grade_label']}) — "
+                            f"**Trang {src['page']}** · *Nguồn: {src['source_type']} (Độ khớp: {src['score']})*"
+                        )
+                        st.caption(src["text"])
+                        if s_i < len(msg["sources"]):
+                            st.divider()
+
+    typed_prompt = st.chat_input(
+        "Nhập câu hỏi Sinh học, bài tập cần giải, hoặc nội dung bạn chưa hiểu để AI giảng bài...",
+        key="sgk_chatbot_input",
+    )
+
+    active_prompt = typed_prompt or st.session_state.pop("chat_pending_prompt", None)
+
+    if active_prompt:
+        attached_bytes = None
+        attached_pil = None
+        if chat_uploaded_img is not None:
+            attached_bytes = chat_uploaded_img.getvalue()
+            attached_pil = Image.open(io.BytesIO(attached_bytes)).convert("RGB")
+
+        user_entry = {
+            "role": "user",
+            "content": active_prompt,
+            "image_bytes": attached_bytes,
+        }
+        st.session_state["chat_messages"].append(user_entry)
+
+        with st.chat_message("user", avatar="🧑‍🎓"):
+            if attached_bytes:
+                st.image(attached_bytes, width=300)
+            st.markdown(active_prompt)
+
+        with st.chat_message("assistant", avatar="🧬"):
+            with st.spinner("🔍 Đang tra cứu Sách giáo khoa PDF và biên soạn câu trả lời..."):
+                retrieved_docs = retrieve_sgk_for_chatbot(
+                    query=active_prompt,
+                    book_filter=selected_book_scope,
+                    top_k=6,
+                )
+                ai_reply, err_text = call_gemini_sgk_tutor(
+                    user_prompt=active_prompt,
+                    chat_history=st.session_state["chat_messages"][:-1],
+                    retrieved_sources=retrieved_docs,
+                    tutor_mode=tutor_mode,
+                    pil_image=attached_pil,
+                )
+
+            if err_text:
+                st.error(err_text)
+                final_reply = err_text
+            else:
+                st.markdown(ai_reply)
+                final_reply = ai_reply
+                if retrieved_docs:
+                    with st.expander(
+                        f"📚 Nguồn trích dẫn từ PDF SGK đã tra cứu ({len(retrieved_docs)} đoạn liên quan)",
+                        expanded=False,
+                    ):
+                        for s_i, src in enumerate(retrieved_docs, start=1):
+                            st.markdown(
+                                f"**{s_i}. {src['book_title']}** ({src['grade_label']}) — "
+                                f"**Trang {src['page']}** · *Nguồn: {src['source_type']} (Độ khớp: {src['score']})*"
+                            )
+                            st.caption(src["text"])
+                            if s_i < len(retrieved_docs):
+                                st.divider()
+
+        st.session_state["chat_messages"].append({
+            "role": "assistant",
+            "content": final_reply,
+            "sources": retrieved_docs if not err_text else [],
+        })
+        st.rerun()
+
+
+# ==============================================================================
+# 8. GIAO DIỆN 5 CHẾ ĐỘ HOẠT ĐỘNG (TABS)
+# ==============================================================================
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "📊 Chế độ 1: Kiểm thử Tập Test 20%",
     "📤 Chế độ 2: Tải lên 1 ảnh sơ đồ bất kỳ",
-    "📝 Chế độ 3: Tạo bộ đề nhiều câu (30–40 câu) & Xuất Word / PDF",
-    "📚 Thư viện & Đọc SGK Điện tử",
+    "📝 Chế độ 3: Tạo bộ đề thi & Xuất Word / PDF",
+    "📚 Thư viện SGK",
+    "💬 Chatbot Gia sư",
 ])
 
 # ------------------------------------------------------------------------------
@@ -2524,3 +3544,9 @@ with tab4:
         render_ebook_reader_view(st.session_state["lib_active_book"])
     else:
         render_library_catalog_view()
+
+# ------------------------------------------------------------------------------
+# TAB 5: TRỢ LÝ AI & GIA SƯ GIẢNG BÀI TỪ PDF SÁCH GIÁO KHOA
+# ------------------------------------------------------------------------------
+with tab5:
+    render_sgk_chatbot_tab()
