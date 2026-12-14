@@ -1,0 +1,7 @@
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc
+.env
+data/
+chroma_db/
